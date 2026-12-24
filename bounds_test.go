@@ -6,8 +6,10 @@ package msbinary
 // Work is charged before it is done, and no bytes are read twice unseen.
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -198,10 +200,24 @@ func TestExcelEmptyCellsAreCounted(t *testing.T) {
 		}
 		file := cells(t, nil, records...)
 		t.Log(name)
-		refused(t, file, Limits{MaxRecords: 5000}, ErrLimit, "records")
-		if _, err := parse(file, Limits{MaxRecords: 30000}); err != nil {
+		refused(t, file, Limits{MaxEmptyCells: 5000}, ErrLimit, "empty cells")
+		// They are records too.
+		refused(t, file, Limits{MaxRecords: 1000, MaxEmptyCells: 30000}, ErrLimit, "records")
+		if _, err := parse(file, Limits{MaxRecords: 30000, MaxEmptyCells: 30000}); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// 65536 rows with 64 columns left empty are an ordinary sheet.
+func TestExcelWideSparseSheet(t *testing.T) {
+	var records [][]byte
+	for row := range 1 << 16 {
+		records = append(records, rec(recNumber, at(row, 64), f64(1)))
+	}
+	res := must(t, cells(t, nil, records...))
+	if got, want := len(res.Parts[0].Text), (1<<16)*(64+2)-1; got != want {
+		t.Errorf("got %d bytes of text, want %d", got, want)
 	}
 }
 
@@ -213,6 +229,34 @@ func TestExcelHiddenSheets(t *testing.T) {
 		if res.Parts[0].Hidden != want {
 			t.Errorf("state %d: hidden is %v", state, res.Parts[0].Hidden)
 		}
+	}
+}
+
+// A slide refers many times to a header of many tiny texts: what one reference
+// costs must follow what it is charged, not how many texts there are.
+func TestPowerPointOutlineReferenceCost(t *testing.T) {
+	const texts, refs = 1000, 1000
+	for name, c := range map[string]struct {
+		text string
+		want int // bytes of text returned
+	}{
+		"empty": {"", 0},
+		"tiny":  {"x", refs*(2*texts) - 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			list := box(rtSlideListText, 0, cat(slidePersist(2, 256), header, bytes.Repeat(textBytes(c.text), texts)))
+			file := simpleDeck(t, list, box(rtSlide, 0, bytes.Repeat(atom(rtOutlineTextRef, 0, u32(0)), refs)))
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			res := must(t, file)
+			runtime.ReadMemStats(&after)
+			if got := len(res.Parts[0].Text); got != c.want {
+				t.Errorf("got %d bytes of text, want %d", got, c.want)
+			}
+			if got := after.TotalAlloc - before.TotalAlloc; got > 24<<20 {
+				t.Errorf("allocated %d bytes for a file of %d", got, len(file))
+			}
+		})
 	}
 }
 

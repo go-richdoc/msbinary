@@ -135,11 +135,13 @@ func (r *Result) Text() string {
 // otherwise. Character formatting is not read.
 //
 // The document costs far more memory than the text. Measured on arm64, it
-// holds up to about ninety bytes of heap for each byte of text, and allocates up to twice that while it is built: the worst case is a sheet of
-// empty lines, which newlines inside cells make; empty cells cost about
-// sixty-four. At the default [Limits.MaxText] that is about 1.4 GiB held. A sheet
-// with sparse cells makes many empty table cells; for a parsed file
-// [Limits.MaxRecords] bounds their number. Lower the limits, or use the parts
+// holds up to about ninety bytes of heap for each byte of text, and allocates
+// up to twice that while it is built: rows and lines that are empty or nearly
+// so cost the most. Ninety times the default [Limits.MaxText] is about
+// 1.4 GiB. A part has a heading even when it has no text, about a hundred and
+// ten bytes each; for a parsed file [Limits.MaxRecords] bounds their number. A
+// sheet with sparse cells makes many empty table cells, about sixty-four bytes
+// each, bounded by [Limits.MaxEmptyCells]. Lower the limits, or use the parts
 // directly, where memory is scarce.
 func (r *Result) Document() *richdoc.Document {
 	d := &richdoc.Document{}
@@ -187,13 +189,20 @@ type Limits struct {
 	// MaxInput is the largest file accepted, and the largest stream read.
 	// Default 64 MiB.
 	MaxInput int64
-	// MaxText is the most text returned, in bytes of UTF-8. A PowerPoint text
+	// MaxText is the most text returned, in bytes of UTF-8, as long as
+	// [Result.Text] gives it, separators included. A PowerPoint text
 	// is charged as stored, before its line ends are trimmed, and the shared
 	// strings of a workbook may not be longer than this either. Default 16 MiB.
 	MaxText int
-	// MaxRecords is the most records, cells (the empty ones between two cells
-	// of a row included), pieces and directory entries processed. Default 4 Mi.
+	// MaxRecords is the most records, cells (the empty ones before and between
+	// the cells of a row included), pieces and directory entries processed.
+	// Default 8 Mi: an ordinary wide and sparse sheet has millions of empty
+	// cells.
 	MaxRecords int
+	// MaxEmptyCells is the most empty cells that rows of a workbook may hold
+	// before and between their cells, which also count as records. Each costs
+	// [Result.Document] about sixty-four bytes. Default 6 Mi.
+	MaxEmptyCells int
 }
 
 func (l Limits) orDefaults() Limits {
@@ -204,7 +213,10 @@ func (l Limits) orDefaults() Limits {
 		l.MaxText = 16 << 20
 	}
 	if l.MaxRecords <= 0 {
-		l.MaxRecords = 4 << 20
+		l.MaxRecords = 8 << 20
+	}
+	if l.MaxEmptyCells <= 0 {
+		l.MaxEmptyCells = 6 << 20
 	}
 	return l
 }
@@ -216,6 +228,7 @@ type meter struct {
 	records int
 	text    int
 	shared  int // bytes of shared strings
+	empty   int // empty cells
 }
 
 // count counts n records or cells.
@@ -225,6 +238,15 @@ func (m *meter) count(n int) error {
 	}
 	m.records += n
 	return nil
+}
+
+// blank counts n empty cells, which are cells too.
+func (m *meter) blank(n int) error {
+	if n > m.lim.MaxEmptyCells-m.empty {
+		return fmt.Errorf("%w: more than %d empty cells", ErrLimit, m.lim.MaxEmptyCells)
+	}
+	m.empty += n
+	return m.count(n)
 }
 
 // tick counts one record and looks at the context now and then.

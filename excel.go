@@ -521,30 +521,51 @@ func sheet(b *biff, sst []string) (string, error) {
 
 // join lays the cells out in rows. Of two records for one cell, the last wins.
 func join(m *meter, cells []cell) (string, error) {
+	// A sort cannot be left: once the context is done, every cell compares
+	// equal, which ends it soon, and its result is dropped.
+	var compared int
+	var cancelled error
 	slices.SortStableFunc(cells, func(a, b cell) int {
+		if cancelled == nil {
+			compared++
+			cancelled = m.pulse(compared)
+		}
+		if cancelled != nil {
+			return 0
+		}
 		return cmp.Or(cmp.Compare(a.row, b.row), cmp.Compare(a.col, b.col))
 	})
+	if cancelled != nil {
+		return "", cancelled
+	}
 	var out strings.Builder
 	row, col := -1, 0
 	for i, c := range cells {
+		if err := m.pulse(i); err != nil {
+			return "", err
+		}
 		if i+1 < len(cells) && cells[i+1].row == c.row && cells[i+1].col == c.col {
 			continue
 		}
 		empty := c.col - col - 1 // cells between the one before and this one
+		tabs := c.col - col
+		separators := tabs
 		if c.row != row {
+			// The newline before the row; that of the first row stands for the
+			// one [Result.Text] puts after the sheet.
 			if row >= 0 {
 				out.WriteByte('\n')
 			}
-			row, col, empty = c.row, 0, c.col
+			row, empty, tabs, separators = c.row, c.col, c.col, c.col+1
 		}
-		if err := m.count(empty); err != nil {
+		if err := m.blank(empty); err != nil {
 			return "", err
 		}
 		// The first separator of a cell was paid for with it.
-		if err := m.spend(max(c.col-col-1, 0)); err != nil {
+		if err := m.spend(max(separators-1, 0)); err != nil {
 			return "", err
 		}
-		out.WriteString(strings.Repeat("\t", c.col-col))
+		out.WriteString(strings.Repeat("\t", tabs))
 		out.WriteString(c.text)
 		col = c.col
 	}

@@ -119,7 +119,8 @@ func readWord(m *meter, f *cfb.File, res *Result) error {
 		if text == "" {
 			continue
 		}
-		if err := m.spend(len(text)); err != nil {
+		// And the newline [Result.Text] puts after the part.
+		if err := m.spend(len(text) + 1); err != nil {
 			return err
 		}
 		res.Parts = append(res.Parts, Part{Kind: p.kind, Text: text})

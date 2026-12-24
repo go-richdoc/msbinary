@@ -47,8 +47,9 @@ Things to know before comparing documents:
   placeholder character (for example `*`), not as what the slide shows.
 - `Document()` gives sheets as tables, so a sparse sheet gives many empty
   cells. It holds up to about ninety bytes of heap for each byte of text (arm64;
-  the worst case is a sheet of newlines inside cells), about 1.4 GiB at the
-  default `MaxText`. The parts themselves cost far less.
+  rows and lines that are empty or nearly so), about 1.4 GiB at the default
+  `MaxText`, and about 110 bytes for each part's heading, even when the part has
+  no text (`MaxRecords` bounds the parts). The parts themselves cost far less.
 
 ## Errors
 
@@ -68,9 +69,11 @@ A failed `Parse` returns no result: there is no partial text.
 |---|---|---|
 | `MaxInput` | 64 MiB | size of the file, and of each stream read |
 | `MaxText` | 16 MiB | bytes of text, separators included; PowerPoint text as stored; Excel shared strings, used or not |
-| `MaxRecords` | 4 Mi | records, pieces and references followed, empty cells of a row |
+| `MaxRecords` | 8 Mi | records, cells (empty ones included), pieces and references followed |
+| `MaxEmptyCells` | 6 Mi | empty cells before and between the cells of Excel rows |
 
-The context is checked while reading, also inside one long text. Offsets and
+The context is checked while reading, also inside one long text and while the
+cells of a sheet are sorted and laid out. Offsets and
 counts from the file are checked before use, and the chain of PowerPoint edits
 can only go backwards. A file may refer to the same bytes more than once:
 

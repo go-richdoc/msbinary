@@ -170,7 +170,8 @@ type listed struct {
 	persistID, slideID uint32
 	offset             uint32
 	body               []byte     // of its container
-	texts              [][]string // by text header
+	atoms              [][]string // text atoms, by text header
+	texts              []string   // the same, joined: a reference costs one string
 	used               []bool
 }
 
@@ -190,10 +191,10 @@ func slideList(m *meter, body []byte) ([]*listed, error) {
 		l := list[len(list)-1]
 		switch r.typ {
 		case rtTextHeader:
-			l.texts = append(l.texts, nil)
+			l.atoms = append(l.atoms, nil)
 			l.used = append(l.used, false)
 		case rtTextChars, rtTextBytes:
-			if len(l.texts) == 0 {
+			if len(l.atoms) == 0 {
 				return damaged("text without a header")
 			}
 			text, err := pptText(m, r)
@@ -201,12 +202,19 @@ func slideList(m *meter, body []byte) ([]*listed, error) {
 				return err
 			}
 			// A second text under one header is kept too.
-			l.texts[len(l.texts)-1] = append(l.texts[len(l.texts)-1], text)
+			l.atoms[len(l.atoms)-1] = append(l.atoms[len(l.atoms)-1], text)
 		}
 		return nil
 	})
+	for _, l := range list {
+		for _, atoms := range l.atoms {
+			l.texts = append(l.texts, strings.Join(slices.DeleteFunc(atoms, isEmpty), "\n"))
+		}
+	}
 	return list, err
 }
+
+func isEmpty(s string) bool { return s == "" }
 
 var breaks = strings.NewReplacer("\r", "\n", "\v", "\n") // paragraph and line breaks
 
@@ -265,12 +273,10 @@ func page(m *meter, l *listed) (string, uint32, error) {
 				i := le32(r.body)
 				l.used[i] = true
 				// Each use is paid again, so repeating one is bounded.
-				for _, text := range l.texts[i] {
-					if err := m.spend(len(text) + 1); err != nil {
-						return err
-					}
-					lines = append(lines, text)
+				if err := m.spend(len(l.texts[i]) + 1); err != nil {
+					return err
 				}
+				lines = append(lines, l.texts[i])
 			case r.typ == rtNotesAtom:
 				if len(r.body) < 4 {
 					return damaged("short NotesAtom")
@@ -284,12 +290,12 @@ func page(m *meter, l *listed) (string, uint32, error) {
 		return "", 0, err
 	}
 	// Outline text that no shape refers to is still text of the slide.
-	for i, texts := range l.texts {
+	for i, text := range l.texts {
 		if !l.used[i] {
-			lines = append(lines, texts...)
+			lines = append(lines, text)
 		}
 	}
-	lines = slices.DeleteFunc(lines, func(s string) bool { return s == "" })
+	lines = slices.DeleteFunc(lines, isEmpty)
 	return strings.Join(lines, "\n"), notesOf, nil
 }
 
