@@ -67,7 +67,9 @@ func refused(t *testing.T, file []byte, lim Limits, want error, says ...string) 
 		t.Fatal(err)
 	}
 	if !errors.Is(err, want) || res != nil {
-		t.Errorf("got %v, %v; want only %v", res, err, want)
+		// The precision keeps a wrong answer with a long text from burying
+		// the failures under it.
+		t.Errorf("got %.80v, %v; want only %v", res, err, want)
 		return
 	}
 	for _, s := range says {
