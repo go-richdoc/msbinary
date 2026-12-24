@@ -44,15 +44,36 @@ func build(t testing.TB, streams ...strm) []byte {
 }
 
 func parse(file []byte, lim Limits) (*Result, error) {
-	return Parse(context.Background(), bytes.NewReader(file), int64(len(file)), lim)
+	return parseCtx(context.Background(), file, lim)
 }
 
-// refused asserts the error and that no text comes with it.
-func refused(t *testing.T, file []byte, lim Limits, want error) {
+func parseCtx(ctx context.Context, file []byte, lim Limits) (*Result, error) {
+	var res *Result
+	err := guarded(func() (err error) {
+		res, err = Parse(ctx, bytes.NewReader(file), int64(len(file)), lim)
+		return err
+	})
+	if errors.Is(err, errHung) {
+		return nil, err // res still belongs to the call that does not end
+	}
+	return res, err
+}
+
+// refused asserts the error, what it says, and that no text comes with it.
+func refused(t *testing.T, file []byte, lim Limits, want error, says ...string) {
 	t.Helper()
 	res, err := parse(file, lim)
+	if errors.Is(err, errHung) {
+		t.Fatal(err)
+	}
 	if !errors.Is(err, want) || res != nil {
 		t.Errorf("got %v, %v; want only %v", res, err, want)
+		return
+	}
+	for _, s := range says {
+		if !strings.Contains(err.Error(), s) {
+			t.Errorf("got %v; want it to say %q", err, s)
+		}
 	}
 }
 

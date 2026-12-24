@@ -5,8 +5,6 @@ package msbinary
 
 import (
 	"bytes"
-	"context"
-	"errors"
 	"testing"
 	"unicode/utf16"
 )
@@ -31,22 +29,26 @@ func overstate(t *testing.T, file []byte, name string) []byte {
 	return nil
 }
 
+// Every stream that is read can claim more than it holds. The refusal is the
+// one of the stream, not of whatever an empty stream would lack.
 func TestStreamShorterThanItsDirectoryEntry(t *testing.T) {
+	word := newWord([]int{3}, piece{text: "abc", ascii: true}).file(t)
+	deck := simpleDeck(t, nil)
 	for _, c := range []struct {
 		name   string
 		file   []byte
 		stream string
 	}{
-		{"word", newWord([]int{3}, piece{text: "abc", ascii: true}).file(t), "WordDocument"},
+		{"word", word, "WordDocument"},
+		{"word table", word, "0Table"},
 		{"excel", cells(t, nil), "Workbook"},
-		{"powerpoint", simpleDeck(t, nil), "PowerPoint Document"},
+		{"powerpoint", deck, "PowerPoint Document"},
+		{"powerpoint user", deck, "Current User"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			bad := overstate(t, c.file, c.stream)
-			_, err := Parse(context.Background(), bytes.NewReader(bad), int64(len(bad)), Limits{})
-			if !errors.Is(err, ErrTruncated) && !errors.Is(err, ErrLimit) {
-				t.Fatalf("got %v", err)
-			}
+			refused(t, bad, Limits{}, ErrTruncated, "cfb:")
+			refused(t, bad, Limits{MaxInput: 64 << 10}, ErrLimit, c.stream)
 		})
 	}
 }

@@ -57,7 +57,11 @@ func TestDetect(t *testing.T) {
 		{file: cfbMagic[:5], err: ErrTruncated},
 		{file: cat(cfbMagic, make([]byte, 100)), err: ErrTruncated},
 	} {
-		got, err := Detect(bytes.NewReader(c.file), int64(len(c.file)))
+		var got Format
+		err := guarded(func() (err error) {
+			got, err = Detect(bytes.NewReader(c.file), int64(len(c.file)))
+			return err
+		})
 		if got != c.format || !errors.Is(err, c.err) {
 			t.Errorf("Detect(%.12x) = %v, %v; want %v, %v", c.file, got, err, c.format, c.err)
 		}
@@ -69,21 +73,22 @@ func TestDetect(t *testing.T) {
 
 func TestParseRefusals(t *testing.T) {
 	file := newWord(nil, piece{"text", true}).file(t)
-	refused(t, file, Limits{MaxInput: 100}, ErrLimit)
+	refused(t, file, Limits{MaxInput: 100}, ErrLimit, "file of")
 	refused(t, []byte("nothing"), Limits{}, ErrNotOffice)
 	// A file cut anywhere gives an error and nothing else.
-	for n := 0; n < len(file)-512; n += 256 {
-		if res, err := parse(file[:n], Limits{}); err == nil || res != nil {
-			t.Fatalf("cut at %d: %v, %v", n, res, err)
-		}
+	for n := 256; n < len(file)-512; n += 256 {
+		refused(t, file[:n], Limits{}, ErrTruncated)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := Parse(ctx, bytes.NewReader(file), int64(len(file)), Limits{}); !errors.Is(err, context.Canceled) {
-		t.Error(err)
+	// A context that is already done is answered before the file is looked at.
+	for _, f := range [][]byte{file, []byte("nothing")} {
+		if _, err := parseCtx(ctx, f, Limits{}); !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
 	}
 	late := &lateContext{Context: context.Background(), answers: 1}
-	if res, err := Parse(late, bytes.NewReader(file), int64(len(file)), Limits{}); !errors.Is(err, context.Canceled) || res != nil {
+	if res, err := parseCtx(late, file, Limits{}); !errors.Is(err, context.Canceled) || res != nil {
 		t.Error(res, err)
 	}
 }
@@ -101,18 +106,26 @@ func TestStreamErrors(t *testing.T) {
 		t.Error(err)
 	}
 	for _, name := range []string{"0Table", "1Table"} {
-		if _, err := stream(f, name, Limits{}.orDefaults()); !errors.Is(err, ErrTruncated) {
+		err := guarded(func() error {
+			_, err := stream(f, name, Limits{}.orDefaults())
+			return err
+		})
+		if !errors.Is(err, ErrTruncated) {
 			t.Error(err)
 		}
 	}
 }
 
 func TestNames(t *testing.T) {
-	got := []string{Word.String(), Excel.String(), PowerPoint.String(), Format(0).String(),
-		Body.String(), Notes.String(), PartKind(-1).String(), PartKind(99).String()}
+	var got []string
+	err := guarded(func() error {
+		got = []string{Word.String(), Excel.String(), PowerPoint.String(), Format(0).String(),
+			Body.String(), Notes.String(), PartKind(-1).String(), PartKind(99).String()}
+		return nil
+	})
 	want := []string{"doc", "xls", "ppt", "unknown", "body", "notes", "unknown", "unknown"}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("%q", got)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("%q %v", got, err)
 	}
 }
 
@@ -173,8 +186,11 @@ func TestWordFields(t *testing.T) {
 	if got := res.Parts[0].Text; got != "a  7 b c yes z." {
 		t.Errorf("%q", got)
 	}
-	for _, s := range []string{"\x14", "a\x15", "\x13open", "\x13 \x14 result"} {
-		refused(t, newWord(nil, piece{s, true}).file(t), Limits{}, ErrTruncated)
+	for s, says := range map[string]string{
+		"\x14": "without a field", "a\x15": "without a field",
+		"\x13open": "unclosed field", "\x13 \x14 result": "unclosed field",
+	} {
+		refused(t, newWord(nil, piece{s, true}).file(t), Limits{}, ErrTruncated, says)
 	}
 }
 
@@ -191,6 +207,11 @@ func TestWordTableStreamAndPrc(t *testing.T) {
 	}
 	refused(t, file, Limits{MaxRecords: 1}, ErrLimit)
 	refused(t, file, Limits{MaxRecords: 2}, ErrLimit)
+	// The limit is met among the Prc entries, before the fault behind them.
+	copy(w.doc[422:], u32(2*len(prc)+3))
+	bad := build(t, strm{"WordDocument", w.doc}, strm{"1Table", cat(prc, prc, []byte{3, 0, 0})})
+	refused(t, bad, Limits{MaxRecords: 1}, ErrLimit, "records")
+	refused(t, bad, Limits{}, ErrTruncated, "no piece table")
 }
 
 func TestWordHostile(t *testing.T) {
@@ -200,42 +221,43 @@ func TestWordHostile(t *testing.T) {
 	for name, c := range map[string]struct {
 		edit func(w *wordFile)
 		want error
+		says string
 	}{
-		"no FIB":        {func(w *wordFile) { w.doc = w.doc[:31] }, ErrTruncated},
-		"short FIB":     {func(w *wordFile) { w.doc = w.doc[:400] }, ErrTruncated},
-		"Word 6":        {func(w *wordFile) { set(w.doc, 0, u16(0xA5DC)) }, ErrUnsupportedVersion},
-		"old nFib":      {func(w *wordFile) { set(w.doc, 2, u16(0x00BF)) }, ErrUnsupportedVersion},
-		"signature":     {func(w *wordFile) { set(w.doc, 0, u16(1)) }, ErrTruncated},
-		"encrypted":     {func(w *wordFile) { set(w.doc, 10, u16(fEncrypted)) }, ErrEncrypted},
-		"csw":           {func(w *wordFile) { set(w.doc, 32, u16(1)) }, ErrTruncated},
-		"cslw":          {func(w *wordFile) { set(w.doc, 62, u16(1)) }, ErrTruncated},
-		"cbRgFcLcb":     {func(w *wordFile) { set(w.doc, 152, u16(33)) }, ErrTruncated},
-		"negative":      {func(w *wordFile) { set(w.doc, 80, u32(-1)) }, ErrTruncated},
-		"huge":          {func(w *wordFile) { set(w.doc, 76, u32(1<<30)) }, ErrLimit},
-		"huge sum":      {func(w *wordFile) { set(w.doc, 76, u32(1<<23, 1<<23, 1<<23)) }, ErrLimit},
-		"Clx outside":   {func(w *wordFile) { set(w.doc, 418, u32(-1)) }, ErrTruncated},
-		"Prc outside":   {func(w *wordFile) { set(w.table, 0, []byte{1, 0xFF, 0xFF}) }, ErrTruncated},
-		"no Pcdt":       {func(w *wordFile) { set(w.table, 0, []byte{3}) }, ErrTruncated},
-		"empty Clx":     {func(w *wordFile) { set(w.doc, 422, u32(0)) }, ErrTruncated},
-		"PlcPcd long":   {func(w *wordFile) { set(w.table, 1, u32(-1)) }, ErrTruncated},
-		"PlcPcd short":  {func(w *wordFile) { set(w.table, 1, u32(0)) }, ErrTruncated},
-		"PlcPcd size":   {func(w *wordFile) { set(w.table, 1, u32(27)) }, ErrTruncated},
-		"first CP":      {func(w *wordFile) { set(w.table, 5, u32(1)) }, ErrTruncated},
-		"CP order":      {func(w *wordFile) { set(w.table, 9, u32(0)) }, ErrTruncated},
-		"piece outside": {func(w *wordFile) { set(w.table, 19, u32(0x3FFFFFFF)) }, ErrTruncated},
-		"too short":     {func(w *wordFile) { set(w.doc, 76, u32(99)) }, ErrTruncated},
+		"no FIB":        {func(w *wordFile) { w.doc = w.doc[:31] }, ErrTruncated, "no FIB"},
+		"short FIB":     {func(w *wordFile) { w.doc = w.doc[:400] }, ErrTruncated, "bad FIB"},
+		"Word 6":        {func(w *wordFile) { set(w.doc, 0, u16(0xA5DC)) }, ErrUnsupportedVersion, "Word 6 or 95"},
+		"old nFib":      {func(w *wordFile) { set(w.doc, 2, u16(0x00BF)) }, ErrUnsupportedVersion, "nFib 191"},
+		"signature":     {func(w *wordFile) { set(w.doc, 0, u16(1)) }, ErrTruncated, "signature"},
+		"encrypted":     {func(w *wordFile) { set(w.doc, 10, u16(fEncrypted)) }, ErrEncrypted, ""},
+		"csw":           {func(w *wordFile) { set(w.doc, 32, u16(1)) }, ErrTruncated, "bad FIB"},
+		"cslw":          {func(w *wordFile) { set(w.doc, 62, u16(1)) }, ErrTruncated, "bad FIB"},
+		"cbRgFcLcb":     {func(w *wordFile) { set(w.doc, 152, u16(33)) }, ErrTruncated, "bad FIB"},
+		"negative":      {func(w *wordFile) { set(w.doc, 80, u32(-1)) }, ErrTruncated, "negative character count"},
+		"huge":          {func(w *wordFile) { set(w.doc, 76, u32(1<<30)) }, ErrLimit, "characters"},
+		"huge sum":      {func(w *wordFile) { set(w.doc, 76, u32(1<<23, 1<<23, 1<<23)) }, ErrLimit, "characters"},
+		"Clx outside":   {func(w *wordFile) { set(w.doc, 418, u32(-1)) }, ErrTruncated, "Clx outside"},
+		"Prc outside":   {func(w *wordFile) { set(w.table, 0, []byte{1, 0xFF, 0xFF}) }, ErrTruncated, "Prc outside"},
+		"no Pcdt":       {func(w *wordFile) { set(w.table, 0, []byte{3}) }, ErrTruncated, "no piece table"},
+		"empty Clx":     {func(w *wordFile) { set(w.doc, 422, u32(0)) }, ErrTruncated, "no piece table"},
+		"PlcPcd long":   {func(w *wordFile) { set(w.table, 1, u32(-1)) }, ErrTruncated, "bad piece table size"},
+		"PlcPcd short":  {func(w *wordFile) { set(w.table, 1, u32(0)) }, ErrTruncated, "bad piece table size"},
+		"PlcPcd size":   {func(w *wordFile) { set(w.table, 1, u32(27)) }, ErrTruncated, "bad piece table size"},
+		"first CP":      {func(w *wordFile) { set(w.table, 5, u32(1)) }, ErrTruncated, "does not start at 0"},
+		"CP order":      {func(w *wordFile) { set(w.table, 9, u32(0)) }, ErrTruncated, "not ascending"},
+		"piece outside": {func(w *wordFile) { set(w.table, 19, u32(0x3FFFFFFF)) }, ErrTruncated, "piece outside"},
+		"too short":     {func(w *wordFile) { set(w.doc, 76, u32(99)) }, ErrTruncated, "shorter than the document"},
 		"no pieces": {func(w *wordFile) {
 			set(w.table, 1, u32(4))
 			set(w.table, 5, u32(0))
-		}, ErrTruncated},
+		}, ErrTruncated, "shorter than the document"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := good()
 			c.edit(&w)
-			refused(t, w.file(t), Limits{}, c.want)
+			refused(t, w.file(t), Limits{}, c.want, c.says)
 		})
 	}
-	refused(t, build(t, strm{"WordDocument", good().doc}), Limits{}, ErrTruncated) // no table stream
+	refused(t, build(t, strm{"WordDocument", good().doc}), Limits{}, ErrTruncated, "no 0Table stream")
 	// Few characters, more bytes of UTF-8 than allowed.
 	refused(t, newWord(nil, piece{"ééé", false}).file(t), Limits{MaxText: 5}, ErrLimit)
 }
@@ -299,67 +321,79 @@ func TestExcel(t *testing.T) {
 
 func TestExcelHostile(t *testing.T) {
 	str := rec(recString, xstr("s"))
-	for name, records := range map[string][][]byte{
-		"short Number":       {rec(recNumber, at(0, 0))},
-		"short RK":           {rec(recRK, at(0, 0))},
-		"short LabelSst":     {rec(recLabelSST, at(0, 0))},
-		"SST index":          {rec(recLabelSST, at(0, 0), u32(0))},
-		"short Label":        {rec(recLabel, []byte{0})},
-		"short string":       {rec(recLabel, at(0, 0), u16(9), []byte{0})},
-		"short BoolErr":      {rec(recBoolErr, at(0, 0))},
-		"error value":        {rec(recBoolErr, at(0, 0), []byte{99, 1})},
-		"short Formula":      {rec(recFormula, at(0, 0))},
-		"formula error":      {formula(0, 0, special(2, 99))},
-		"formula kind":       {formula(0, 0, special(9, 0))},
-		"no String":          {formula(0, 0, special(0, 0)), rec(recNumber, at(1, 0), f64(1))},
-		"bad String":         {formula(0, 0, special(0, 0)), rec(recString, u16(9), []byte{0})},
-		"short MulRk":        {rec(recMulRk, u16(0, 0))},
-		"MulRk size":         {rec(recMulRk, make([]byte, 13))},
-		"MulRk columns":      {rec(recMulRk, u16(0, 0), u16(0), u32(0), u16(5))},
-		"MulRk column range": {rec(recMulRk, u16(0, 256), u16(0), u32(0), u16(256))},
-		"column range":       {rec(recNumber, at(0, 256), f64(1))},
-		"string column":      {formula(0, 256, special(0, 0)), str},
-		"split character":    {rec(recLabel, at(0, 0), u16(1), []byte{1, 'a'})},
-		"runs missing":       {rec(recLabel, at(0, 0), u16(0), []byte{8})},
-		"runs cut":           {rec(recLabel, at(0, 0), u16(0), []byte{8}, u16(1))},
-		"phonetic missing":   {rec(recLabel, at(0, 0), u16(0), []byte{4})},
-		"phonetic negative":  {rec(recLabel, at(0, 0), u16(0), []byte{4}, u32(-1))},
-		"phonetic huge":      {rec(recLabel, at(0, 0), u16(0), []byte{12}, u16(1), u32(0x7FFFFFFF), u32(0))},
+	for name, c := range map[string]struct {
+		records [][]byte
+		says    string
+	}{
+		"short Number":       {[][]byte{rec(recNumber, at(0, 0))}, "bad cell record"},
+		"short RK":           {[][]byte{rec(recRK, at(0, 0))}, "bad cell record"},
+		"short LabelSst":     {[][]byte{rec(recLabelSST, at(0, 0))}, "bad cell record"},
+		"SST index":          {[][]byte{rec(recLabelSST, at(0, 0), u32(0))}, "bad cell record"},
+		"short Label":        {[][]byte{rec(recLabel, []byte{0})}, "bad cell record"},
+		"short string":       {[][]byte{rec(recLabel, at(0, 0), u16(9), []byte{0})}, "string past"},
+		"short BoolErr":      {[][]byte{rec(recBoolErr, at(0, 0))}, "bad cell record"},
+		"error value":        {[][]byte{rec(recBoolErr, at(0, 0), []byte{99, 1})}, "unknown error value"},
+		"short Formula":      {[][]byte{rec(recFormula, at(0, 0))}, "bad cell record"},
+		"formula error":      {[][]byte{formula(0, 0, special(2, 99))}, "unknown error value"},
+		"formula kind":       {[][]byte{formula(0, 0, special(9, 0))}, "unknown formula value"},
+		"no String":          {[][]byte{formula(0, 0, special(0, 0)), rec(recNumber, at(1, 0), f64(1))}, "formula string is missing"},
+		"bad String":         {[][]byte{formula(0, 0, special(0, 0)), rec(recString, u16(9), []byte{0})}, "string past"},
+		"short MulRk":        {[][]byte{rec(recMulRk, u16(0, 0))}, "bad MulRk"},
+		"MulRk size":         {[][]byte{rec(recMulRk, make([]byte, 13))}, "bad MulRk"},
+		"MulRk columns":      {[][]byte{rec(recMulRk, u16(0, 0), u16(0), u32(0), u16(5))}, "bad MulRk"},
+		"MulRk column range": {[][]byte{rec(recMulRk, u16(0, 256), u16(0), u32(0), u16(256))}, "column out of range"},
+		"column range":       {[][]byte{rec(recNumber, at(0, 256), f64(1))}, "column out of range"},
+		"string column":      {[][]byte{formula(0, 256, special(0, 0)), str}, "column out of range"},
+		"split character":    {[][]byte{rec(recLabel, at(0, 0), u16(1), []byte{1, 'a'})}, "character split"},
+		"runs missing":       {[][]byte{rec(recLabel, at(0, 0), u16(0), []byte{8})}, "string past"},
+		"runs cut":           {[][]byte{rec(recLabel, at(0, 0), u16(0), []byte{8}, u16(1))}, "string past"},
+		"phonetic missing":   {[][]byte{rec(recLabel, at(0, 0), u16(0), []byte{4})}, "string past"},
+		// Three of the four bytes of the size, all zero: read as a size of 0, the
+		// string would be whole.
+		"phonetic cut":      {[][]byte{rec(recLabel, at(0, 0), u16(0), []byte{4, 0, 0, 0})}, "string past"},
+		"phonetic negative": {[][]byte{rec(recLabel, at(0, 0), u16(0), []byte{4}, u32(-1))}, "negative phonetic"},
+		"phonetic huge":     {[][]byte{rec(recLabel, at(0, 0), u16(0), []byte{12}, u16(1), u32(0x7FFFFFFF), u32(0))}, "string past"},
 	} {
-		t.Run(name, func(t *testing.T) { refused(t, cells(t, nil, records...), Limits{}, ErrTruncated) })
+		t.Run(name, func(t *testing.T) { refused(t, cells(t, nil, c.records...), Limits{}, ErrTruncated, c.says) })
 	}
 
 	one := book(nil, xsheet{name: "S"})
 	cut := func(n int) []byte { return xls(t, one[:n]) }
-	refused(t, cut(len(one)-2), Limits{}, ErrTruncated) // record header
-	refused(t, cells(t, nil, []byte{1, 0, 9}), Limits{}, ErrTruncated)
+	refused(t, cut(len(one)-2), Limits{}, ErrTruncated, "record header past")
+	refused(t, cells(t, nil, []byte{1, 0, 9}), Limits{}, ErrTruncated, "record past the end")
+
+	// The BOF of a sheet is held to the same version as that of the workbook.
+	old := bytes.Clone(one)
+	copy(old[len(old)-len(eof)-len(bof(0x10))+4:], u16(0x500))
+	refused(t, xls(t, old), Limits{}, ErrUnsupportedVersion, "not BIFF8")
 
 	for name, c := range map[string]struct {
 		stream []byte
 		want   error
+		says   string
 	}{
-		"empty":            {nil, ErrTruncated},
-		"no BOF":           {eof, ErrTruncated},
-		"short BOF":        {rec(recBOF, u16(biff8)), ErrTruncated},
-		"BIFF5":            {rec(recBOF, u16(0x500, 5)), ErrUnsupportedVersion},
-		"not globals":      {bof(0x10), ErrTruncated},
-		"no EOF":           {bof(dtGlobals), ErrTruncated},
-		"record cut":       {cat(bof(dtGlobals), u16(1, 9)), ErrTruncated},
-		"FilePass":         {book(rec(recFilePass, u16(1))), ErrEncrypted},
-		"short BoundSheet": {book(rec(recBoundSheet, u32(0))), ErrTruncated},
-		"long sheet name":  {book(rec(recBoundSheet, u32(0), []byte{0, 0, 9, 0})), ErrTruncated},
-		"sheet outside":    {book(rec(recBoundSheet, u32(-1), []byte{0, 0, 0, 0})), ErrTruncated},
-		"sheet at the end": {book(rec(recBoundSheet, u32(len(book(nil))+12), []byte{0, 0, 0, 0})), ErrTruncated},
-		"sheet not BOF":    {book(rec(recBoundSheet, u32(len(book(nil))+8), []byte{0, 0, 0, 0})), ErrTruncated},
+		"empty":            {nil, ErrTruncated, "record header past"},
+		"no BOF":           {eof, ErrTruncated, "no BOF record"},
+		"short BOF":        {rec(recBOF, u16(biff8)), ErrTruncated, "no BOF record"},
+		"BIFF5":            {rec(recBOF, u16(0x500, 5)), ErrUnsupportedVersion, "not BIFF8"},
+		"not globals":      {bof(0x10), ErrTruncated, "no workbook globals"},
+		"no EOF":           {bof(dtGlobals), ErrTruncated, "record header past"},
+		"record cut":       {cat(bof(dtGlobals), u16(1, 9)), ErrTruncated, "record past the end"},
+		"FilePass":         {book(rec(recFilePass, u16(1))), ErrEncrypted, ""},
+		"short BoundSheet": {book(rec(recBoundSheet, u32(0))), ErrTruncated, "short BoundSheet8"},
+		"long sheet name":  {book(rec(recBoundSheet, u32(0), []byte{0, 0, 9, 0})), ErrTruncated, "string past"},
+		"sheet outside":    {book(rec(recBoundSheet, u32(-1), []byte{0, 0, 0, 0})), ErrTruncated, "sheet outside"},
+		"sheet at the end": {book(rec(recBoundSheet, u32(len(book(nil))+12), []byte{0, 0, 0, 0})), ErrTruncated, "record header past"},
+		"sheet not BOF":    {book(rec(recBoundSheet, u32(len(book(nil))+8), []byte{0, 0, 0, 0})), ErrTruncated, "no BOF record"},
 		"same offset": {book(cat(
 			rec(recBoundSheet, u32(0), []byte{0, 0, 0, 0}),
-			rec(recBoundSheet, u32(0), []byte{0, 0, 0, 0}))), ErrTruncated},
-		"short SST":      {book(rec(recSST, u32(1))), ErrTruncated},
-		"negative SST":   {book(rec(recSST, u32(0, -1))), ErrTruncated},
-		"SST count":      {book(rec(recSST, u32(0, 1<<30))), ErrTruncated},
-		"SST string cut": {book(rec(recSST, u32(1, 1), u16(3))), ErrTruncated},
+			rec(recBoundSheet, u32(0), []byte{0, 0, 0, 0}))), ErrTruncated, "two sheets"},
+		"short SST":      {book(rec(recSST, u32(1))), ErrTruncated, "string past"},
+		"negative SST":   {book(rec(recSST, u32(0, -1))), ErrTruncated, "negative string count"},
+		"SST count":      {book(rec(recSST, u32(0, 1<<30))), ErrTruncated, "string past"},
+		"SST string cut": {book(rec(recSST, u32(1, 1), u16(3))), ErrTruncated, "string past"},
 	} {
-		t.Run(name, func(t *testing.T) { refused(t, xls(t, c.stream), Limits{}, c.want) })
+		t.Run(name, func(t *testing.T) { refused(t, xls(t, c.stream), Limits{}, c.want, c.says) })
 	}
 }
 
@@ -385,6 +419,12 @@ func TestExcelLimits(t *testing.T) {
 	long := sst(xstr(strings.Repeat("x", 4000)))
 	use := rec(recLabelSST, at(0, 0), u32(0))
 	refused(t, cells(t, long, bytes.Repeat(use, 1000)), Limits{MaxText: 1 << 20}, ErrLimit)
+
+	// Each limit is met where it is, with something else waiting behind it.
+	refused(t, cells(t, nil), Limits{MaxText: 1}, ErrLimit, "text") // name of an empty sheet
+	refused(t, cells(t, nil, number), Limits{MaxRecords: 5, MaxText: 3}, ErrLimit, "records")
+	short := rec(recSST, u32(0, 1<<30), xstr("a"), xstr("b"))
+	refused(t, xls(t, book(short)), Limits{MaxRecords: 3}, ErrLimit, "records")
 }
 
 func TestPowerPoint(t *testing.T) {
@@ -443,22 +483,25 @@ func TestPowerPointHostile(t *testing.T) {
 		lists   []byte
 		objects [][]byte
 		want    error
+		says    string
 	}{
-		"short persist atom": {list(atom(rtSlidePersistAtom, 0, u32(2))), nil, ErrTruncated},
-		"headless text":      {list(slidePersist(2, 1), textChars("x")), nil, ErrTruncated},
-		"odd text":           {list(slidePersist(2, 1), header, atom(rtTextChars, 0, []byte{1})), nil, ErrTruncated},
-		"cut record":         {u16(0, 0), nil, ErrTruncated},
-		"long record":        {cat(u16(0, 0), u32(-1)), nil, ErrTruncated},
-		"unknown persist":    {one, nil, ErrTruncated},
-		"listed twice":       {list(slidePersist(2, 1), slidePersist(2, 2)), [][]byte{box(rtSlide, 0)}, ErrTruncated},
-		"not a slide":        {one, [][]byte{box(rtNotes, 0)}, ErrTruncated},
-		"not notes":          {box(rtSlideListText, 2, slidePersist(2, 1)), [][]byte{box(rtSlide, 0)}, ErrTruncated},
-		"outline reference":  {one, [][]byte{box(rtSlide, 0, atom(rtOutlineTextRef, 0, u32(0)))}, ErrTruncated},
-		"short reference":    {one, [][]byte{box(rtSlide, 0, atom(rtOutlineTextRef, 0))}, ErrTruncated},
-		"short NotesAtom":    {one, [][]byte{box(rtSlide, 0, atom(rtNotesAtom, 0))}, ErrTruncated},
-		"too deep":           {one, [][]byte{box(rtSlide, 0, deep)}, ErrLimit},
+		"short persist atom": {list(atom(rtSlidePersistAtom, 0, u32(2))), nil, ErrTruncated, "short SlidePersistAtom"},
+		"headless text":      {list(slidePersist(2, 1), textChars("x")), nil, ErrTruncated, "without a header"},
+		"odd text":           {list(slidePersist(2, 1), header, atom(rtTextChars, 0, []byte{1})), nil, ErrTruncated, "odd UTF-16"},
+		"cut record":         {u16(0, 0), nil, ErrTruncated, "record header outside"},
+		"long record":        {cat(u16(0, 0), u32(-1)), nil, ErrTruncated, "record longer"},
+		"unknown persist":    {one, nil, ErrTruncated, "not in the directory"},
+		"listed twice":       {list(slidePersist(2, 1), slidePersist(2, 2)), [][]byte{box(rtSlide, 0)}, ErrTruncated, "listed twice"},
+		"not a slide":        {one, [][]byte{box(rtNotes, 0)}, ErrTruncated, "where 0x03EE belongs"},
+		"not notes":          {box(rtSlideListText, 2, slidePersist(2, 1)), [][]byte{box(rtSlide, 0)}, ErrTruncated, "where 0x03F0 belongs"},
+		"outline reference":  {one, [][]byte{box(rtSlide, 0, atom(rtOutlineTextRef, 0, u32(0)))}, ErrTruncated, "bad outline text reference"},
+		"short reference":    {one, [][]byte{box(rtSlide, 0, atom(rtOutlineTextRef, 0))}, ErrTruncated, "bad outline text reference"},
+		"short NotesAtom":    {one, [][]byte{box(rtSlide, 0, atom(rtNotesAtom, 0))}, ErrTruncated, "short NotesAtom"},
+		"too deep":           {one, [][]byte{box(rtSlide, 0, deep)}, ErrLimit, "nested more than"},
 	} {
-		t.Run(name, func(t *testing.T) { refused(t, simpleDeck(t, c.lists, c.objects...), Limits{}, c.want) })
+		t.Run(name, func(t *testing.T) {
+			refused(t, simpleDeck(t, c.lists, c.objects...), Limits{}, c.want, c.says)
+		})
 	}
 
 	// The same outline text shown by many shapes is paid for each time.
@@ -482,15 +525,15 @@ func TestPowerPointEdits(t *testing.T) {
 
 	docStream := strm{"PowerPoint Document", d.data}
 	user := func(b []byte) []byte { return build(t, docStream, strm{"Current User", b}) }
-	refused(t, build(t, docStream), Limits{}, ErrTruncated)
-	refused(t, user(nil), Limits{}, ErrTruncated)
-	refused(t, user(atom(rtUserEdit, 0)), Limits{}, ErrTruncated)
-	refused(t, user(atom(rtCurrentUser, 0, u32(20))), Limits{}, ErrTruncated)
+	refused(t, build(t, docStream), Limits{}, ErrTruncated, "no Current User stream")
+	refused(t, user(nil), Limits{}, ErrTruncated, "record header outside")
+	refused(t, user(atom(rtUserEdit, 0)), Limits{}, ErrTruncated, "where 0x0FF6 belongs")
+	refused(t, user(atom(rtCurrentUser, 0, u32(20))), Limits{}, ErrTruncated, "short CurrentUserAtom")
 	refused(t, user(currentUser(tokenEncrypted, edit, 0x3F4)), Limits{}, ErrEncrypted)
-	refused(t, user(currentUser(1, edit, 0x3F4)), Limits{}, ErrTruncated)
-	refused(t, user(currentUser(tokenPlain, edit, 0x3F3)), Limits{}, ErrUnsupportedVersion)
-	refused(t, user(currentUser(tokenPlain, -1, 0x3F4)), Limits{}, ErrTruncated)
-	refused(t, user(currentUser(tokenPlain, len(d.data), 0x3F4)), Limits{}, ErrTruncated)
+	refused(t, user(currentUser(1, edit, 0x3F4)), Limits{}, ErrTruncated, "token")
+	refused(t, user(currentUser(tokenPlain, edit, 0x3F3)), Limits{}, ErrUnsupportedVersion, "97-2003")
+	refused(t, user(currentUser(tokenPlain, -1, 0x3F4)), Limits{}, ErrTruncated, "offset outside")
+	refused(t, user(currentUser(tokenPlain, len(d.data), 0x3F4)), Limits{}, ErrTruncated, "record header outside")
 
 	// Each stream below ends with one user edit at the offset given.
 	dir := func(entries ...int) []byte { return atom(rtPersistDirectory, 0, u32(entries...)) }
@@ -501,23 +544,29 @@ func TestPowerPointEdits(t *testing.T) {
 	for name, c := range map[string]struct {
 		parts [][]byte // the last one is the current edit
 		want  error
+		says  string
 	}{
-		"not a user edit":  {[][]byte{doc}, ErrTruncated},
-		"encrypted":        {[][]byte{doc, atom(rtUserEdit, 0, make([]byte, 32))}, ErrEncrypted},
-		"edit size":        {[][]byte{doc, atom(rtUserEdit, 0, make([]byte, 12))}, ErrTruncated},
-		"no directory":     {[][]byte{doc, userEdit(0, 0, 1)}, ErrTruncated},
-		"cut directory":    {[][]byte{doc, atom(rtPersistDirectory, 0, u16(1)), userEdit(0, 8, 1)}, ErrTruncated},
-		"long entry":       {[][]byte{doc, dir(1|9<<20, 0), userEdit(0, 8, 1)}, ErrTruncated},
-		"no document":      {[][]byte{doc, dir(1|1<<20, 0), userEdit(0, 8, 2)}, ErrTruncated},
-		"document offset":  {[][]byte{doc, dir(1|1<<20, 999), userEdit(0, 8, 1)}, ErrTruncated},
-		"loop":             {[][]byte{doc, dir(), userEdit(16, 8, 1)}, ErrTruncated},
-		"forward":          {[][]byte{doc, dir(), userEdit(9999, 8, 1)}, ErrTruncated},
-		"previous missing": {[][]byte{doc, dir(), userEdit(8, 8, 1)}, ErrTruncated},
+		"not a user edit":  {[][]byte{doc}, ErrTruncated, "where 0x0FF5 belongs"},
+		"encrypted":        {[][]byte{doc, atom(rtUserEdit, 0, make([]byte, 32))}, ErrEncrypted, ""},
+		"edit size":        {[][]byte{doc, atom(rtUserEdit, 0, make([]byte, 12))}, ErrTruncated, "bad UserEditAtom size"},
+		"no directory":     {[][]byte{doc, userEdit(0, 0, 1)}, ErrTruncated, "where 0x1772 belongs"},
+		"cut directory":    {[][]byte{doc, atom(rtPersistDirectory, 0, u16(1)), userEdit(0, 8, 1)}, ErrTruncated, "bad persist directory"},
+		"long entry":       {[][]byte{doc, dir(1|9<<20, 0), userEdit(0, 8, 1)}, ErrTruncated, "entry too long"},
+		"no document":      {[][]byte{doc, dir(1|1<<20, 0), userEdit(0, 8, 2)}, ErrTruncated, "no document"},
+		"document offset":  {[][]byte{doc, dir(1|1<<20, 999), userEdit(0, 8, 1)}, ErrTruncated, "offset outside"},
+		"loop":             {[][]byte{doc, dir(), userEdit(16, 8, 1)}, ErrTruncated, "does not go backwards"},
+		"forward":          {[][]byte{doc, dir(), userEdit(9999, 8, 1)}, ErrTruncated, "does not go backwards"},
+		"previous missing": {[][]byte{doc, dir(), userEdit(8, 8, 1)}, ErrTruncated, "where 0x0FF5 belongs"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			data := cat(c.parts...)
 			current := len(data) - len(c.parts[len(c.parts)-1])
-			refused(t, pptFile(t, data, current), Limits{}, c.want)
+			refused(t, pptFile(t, data, current), Limits{}, c.want, c.says)
 		})
 	}
+
+	// The limit is met among the directory entries, before the fault behind them.
+	data := cat(doc, dir(1|2<<20, 0, 0), userEdit(9999, 8, 1))
+	current := len(data) - len(userEdit(0, 0, 0))
+	refused(t, pptFile(t, data, current), Limits{MaxRecords: 3}, ErrLimit, "records")
 }
