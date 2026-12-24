@@ -8,6 +8,13 @@
 // file name. Macros and embedded objects are never executed or followed. The
 // input is treated as hostile: every offset and count is checked, every bound
 // in [Limits] refuses, and an error never comes with partial text.
+//
+// The result is what the file stores, not what an application would display.
+// In a Word file, text deleted under revision tracking and text formatted as
+// hidden are returned with the rest. In a workbook, the cells of hidden sheets
+// are returned and their [Part.Hidden] is set; hidden rows and columns are
+// returned and not marked. Do not use the result to decide what a reader of
+// the document can see. The README lists what is not read.
 package msbinary
 
 import (
@@ -92,6 +99,8 @@ type Part struct {
 	// Number is the 1-based sheet or slide number. Notes carry the number of
 	// their slide, or 0 when they name none that is listed.
 	Number int
+	// Hidden says that a sheet is marked hidden or very hidden.
+	Hidden bool
 	// Text has lines separated by "\n". In a sheet, a line is a row with its
 	// cells separated by "\t".
 	Text string
@@ -125,8 +134,13 @@ func (r *Result) Text() string {
 // each part but the Word body, a table for each sheet, a paragraph per line
 // otherwise. Character formatting is not read.
 //
-// A sheet with sparse cells makes many empty table cells; [Limits.MaxText]
-// bounds their number.
+// The document costs far more memory than the text. Measured on arm64, it
+// holds up to about ninety bytes of heap for each byte of text, and allocates up to twice that while it is built: the worst case is a sheet of
+// empty lines, which newlines inside cells make; empty cells cost about
+// sixty-four. At the default [Limits.MaxText] that is about 1.4 GiB held. A sheet
+// with sparse cells makes many empty table cells; for a parsed file
+// [Limits.MaxRecords] bounds their number. Lower the limits, or use the parts
+// directly, where memory is scarce.
 func (r *Result) Document() *richdoc.Document {
 	d := &richdoc.Document{}
 	for _, p := range r.Parts {
@@ -144,12 +158,17 @@ func (r *Result) Document() *richdoc.Document {
 			continue
 		}
 		var table richdoc.Table
-		for _, line := range strings.Split(p.Text, "\n") {
+		for line := range strings.SplitSeq(p.Text, "\n") {
 			switch {
 			case p.Kind == Sheet:
-				var row []richdoc.Cell
-				for _, c := range strings.Split(line, "\t") {
-					row = append(row, richdoc.Td(richdoc.Txt(c)))
+				row := make([]richdoc.Cell, 0, strings.Count(line, "\t")+1)
+				for c := range strings.SplitSeq(line, "\t") {
+					// An empty cell holds nothing, not an empty text.
+					var cell richdoc.Cell
+					if c != "" {
+						cell = richdoc.Td(richdoc.Txt(c))
+					}
+					row = append(row, cell)
 				}
 				table.Rows = append(table.Rows, row)
 			case line != "":
@@ -168,10 +187,12 @@ type Limits struct {
 	// MaxInput is the largest file accepted, and the largest stream read.
 	// Default 64 MiB.
 	MaxInput int64
-	// MaxText is the most text returned, in bytes of UTF-8. Default 16 MiB.
+	// MaxText is the most text returned, in bytes of UTF-8. A PowerPoint text
+	// is charged as stored, before its line ends are trimmed, and the shared
+	// strings of a workbook may not be longer than this either. Default 16 MiB.
 	MaxText int
-	// MaxRecords is the most records, cells, pieces and directory entries
-	// processed. Default 4 Mi.
+	// MaxRecords is the most records, cells (the empty ones between two cells
+	// of a row included), pieces and directory entries processed. Default 4 Mi.
 	MaxRecords int
 }
 
@@ -194,6 +215,16 @@ type meter struct {
 	lim     Limits
 	records int
 	text    int
+	shared  int // bytes of shared strings
+}
+
+// count counts n records or cells.
+func (m *meter) count(n int) error {
+	if n > m.lim.MaxRecords-m.records {
+		return fmt.Errorf("%w: more than %d records", ErrLimit, m.lim.MaxRecords)
+	}
+	m.records += n
+	return nil
 }
 
 // tick counts one record and looks at the context now and then.
@@ -203,6 +234,15 @@ func (m *meter) tick() error {
 		return fmt.Errorf("%w: more than %d records", ErrLimit, m.lim.MaxRecords)
 	}
 	if m.records&255 == 1 {
+		return m.ctx.Err()
+	}
+	return nil
+}
+
+// pulse looks at the context now and then in a loop over the characters of one
+// text, which can be long.
+func (m *meter) pulse(i int) error {
+	if i&0xFFFF == 0 {
 		return m.ctx.Err()
 	}
 	return nil

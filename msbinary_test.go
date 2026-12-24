@@ -498,6 +498,8 @@ func TestPowerPointHostile(t *testing.T) {
 		"short reference":    {one, [][]byte{box(rtSlide, 0, atom(rtOutlineTextRef, 0))}, ErrTruncated, "bad outline text reference"},
 		"short NotesAtom":    {one, [][]byte{box(rtSlide, 0, atom(rtNotesAtom, 0))}, ErrTruncated, "short NotesAtom"},
 		"too deep":           {one, [][]byte{box(rtSlide, 0, deep)}, ErrLimit, "nested more than"},
+		"short atom in notes": {box(rtSlideListText, 2, slidePersist(2, 1)),
+			[][]byte{box(rtNotes, 0, atom(rtNotesAtom, 0))}, ErrTruncated, "short NotesAtom"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			refused(t, simpleDeck(t, c.lists, c.objects...), Limits{}, c.want, c.says)

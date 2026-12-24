@@ -3,12 +3,26 @@
 
 package msbinary
 
-// The layout below follows [MS-PPT]: PowerPoint Document Stream,
-// CurrentUserAtom, UserEditAtom, PersistDirectoryAtom, PersistDirectoryEntry,
-// SlideListWithTextContainer, NotesListWithTextContainer, SlidePersistAtom,
-// NotesAtom, OutlineTextRefAtom and TextBytesAtom.
+// The layout below follows these pages of [MS-PPT], under
+// https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-ppt/ :
+//
+//	PersistDirectoryAtom        d10a093d-860f-409c-b065-aeb24b830505
+//	PersistDirectoryEntry       6214b5a6-7ca2-4a86-8a0e-5fd3d3eff1c9
+//	RecordHeader                df201194-0cd0-4dfb-bf10-eea353d8eabc
+//	RecordType                  38fb1fa5-0a62-477a-8b14-178df22de812
+//	SlidePersistAtom            48dce412-9692-4f93-aeb7-3d9fdd3a0a5a
+//	SlideListWithTextContainer  307e6d12-7304-47a8-acbd-3e7b8041ad3c
+//	NotesListWithTextContainer  55453e37-0674-4703-bd8d-fcaba335f840
+//	NotesAtom                   9bb3e352-1014-477b-b286-cd43127c3b74
+//	OutlineTextRefAtom          f120afe1-1b65-4dec-a2ce-c5f90fe8b317
+//	TextBytesAtom               80aae34b-2699-43fa-9e6a-c560ae790cd7
+//
+// as well as PowerPoint Document Stream, CurrentUserAtom and UserEditAtom. That
+// a carriage return ends a paragraph and a vertical tab a line was not checked
+// against a page of the specification.
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -114,6 +128,10 @@ func persistDirectory(m *meter, data []byte, edit uint32) (map[uint32]uint32, ui
 			return nil, 0, err
 		}
 		for b := dir.body; len(b) > 0; {
+			// Also for an entry of no offsets: user edits may share a directory.
+			if err := m.tick(); err != nil {
+				return nil, 0, err
+			}
 			if len(b) < 4 {
 				return nil, 0, damaged("bad persist directory")
 			}
@@ -151,7 +169,8 @@ func persistDirectory(m *meter, data []byte, edit uint32) (map[uint32]uint32, ui
 type listed struct {
 	persistID, slideID uint32
 	offset             uint32
-	texts              []string
+	body               []byte     // of its container
+	texts              [][]string // by text header
 	used               []bool
 }
 
@@ -171,7 +190,7 @@ func slideList(m *meter, body []byte) ([]*listed, error) {
 		l := list[len(list)-1]
 		switch r.typ {
 		case rtTextHeader:
-			l.texts = append(l.texts, "")
+			l.texts = append(l.texts, nil)
 			l.used = append(l.used, false)
 		case rtTextChars, rtTextBytes:
 			if len(l.texts) == 0 {
@@ -181,7 +200,8 @@ func slideList(m *meter, body []byte) ([]*listed, error) {
 			if err != nil {
 				return err
 			}
-			l.texts[len(l.texts)-1] = text
+			// A second text under one header is kept too.
+			l.texts[len(l.texts)-1] = append(l.texts[len(l.texts)-1], text)
 		}
 		return nil
 	})
@@ -191,33 +211,38 @@ func slideList(m *meter, body []byte) ([]*listed, error) {
 var breaks = strings.NewReplacer("\r", "\n", "\v", "\n") // paragraph and line breaks
 
 func pptText(m *meter, r record) (string, error) {
-	var u []uint16
-	if r.typ == rtTextBytes {
-		u = make([]uint16, len(r.body))
-		for i, c := range r.body {
-			u[i] = uint16(c)
-		}
-	} else {
+	n := len(r.body)
+	if r.typ == rtTextChars {
 		if len(r.body)%2 != 0 {
 			return "", damaged("odd UTF-16 text")
 		}
-		u = make([]uint16, len(r.body)/2)
-		for i := range u {
+		n /= 2
+	}
+	// Charged as stored, before any work: a character that is trimmed away
+	// costs as much to read as one that is kept.
+	if err := m.spend(n + 1); err != nil {
+		return "", err
+	}
+	u := make([]uint16, n)
+	for i := range u {
+		if err := m.pulse(i); err != nil {
+			return "", err
+		}
+		if r.typ == rtTextChars {
 			u[i] = le16(r.body[2*i:])
+		} else {
+			u[i] = uint16(r.body[i])
 		}
 	}
 	text := strings.Trim(breaks.Replace(string(utf16.Decode(u))), "\n")
-	return text, m.spend(len(text) + 1)
+	// And what UTF-8 adds to it.
+	return text, m.spend(max(len(text)-n, 0))
 }
 
 // page collects the text of the live slide or notes container of l, in the
 // order of its shapes. It returns the slide identifier that a notes container
 // names.
-func page(m *meter, data []byte, l *listed, typ uint16) (string, uint32, error) {
-	root, err := expect(m, data, l.offset, typ)
-	if err != nil {
-		return "", 0, err
-	}
+func page(m *meter, l *listed) (string, uint32, error) {
 	var lines []string
 	var notesOf uint32
 	var walk func(body []byte, depth int) error
@@ -239,9 +264,13 @@ func page(m *meter, data []byte, l *listed, typ uint16) (string, uint32, error) 
 				}
 				i := le32(r.body)
 				l.used[i] = true
-				lines = append(lines, l.texts[i])
 				// Each use is paid again, so repeating one is bounded.
-				return m.spend(len(l.texts[i]) + 1)
+				for _, text := range l.texts[i] {
+					if err := m.spend(len(text) + 1); err != nil {
+						return err
+					}
+					lines = append(lines, text)
+				}
 			case r.typ == rtNotesAtom:
 				if len(r.body) < 4 {
 					return damaged("short NotesAtom")
@@ -251,13 +280,13 @@ func page(m *meter, data []byte, l *listed, typ uint16) (string, uint32, error) 
 			return nil
 		})
 	}
-	if err := walk(root.body, 0); err != nil {
+	if err := walk(l.body, 0); err != nil {
 		return "", 0, err
 	}
 	// Outline text that no shape refers to is still text of the slide.
-	for i, text := range l.texts {
+	for i, texts := range l.texts {
 		if !l.used[i] {
-			lines = append(lines, text)
+			lines = append(lines, texts...)
 		}
 	}
 	lines = slices.DeleteFunc(lines, func(s string) bool { return s == "" })
@@ -317,22 +346,47 @@ func readPowerPoint(m *meter, f *cfb.File, res *Result) error {
 		return err
 	}
 
-	// One object listed twice would be read, and returned, twice.
+	// The pages are objects of their own, one after the other in the stream. One
+	// listed twice would be returned twice; containers that overlap each other,
+	// or the document, would be read through over and over.
+	type span struct{ start, end int }
+	spans := []span{{int(off), int(off) + 8 + len(doc.body)}}
 	seen := map[uint32]bool{}
-	for _, l := range slices.Concat(slides, notes) {
-		if l.offset, ok = persist[l.persistID]; !ok {
-			return damaged("persist identifier not in the directory")
+	open := func(list []*listed, typ uint16) error {
+		for _, l := range list {
+			if l.offset, ok = persist[l.persistID]; !ok {
+				return damaged("persist identifier not in the directory")
+			}
+			if seen[l.offset] {
+				return damaged("persist object listed twice")
+			}
+			seen[l.offset] = true
+			r, err := expect(m, data, l.offset, typ)
+			if err != nil {
+				return err
+			}
+			l.body = r.body
+			spans = append(spans, span{int(l.offset), int(l.offset) + 8 + len(r.body)})
 		}
-		if seen[l.offset] {
-			return damaged("persist object listed twice")
+		return nil
+	}
+	if err := open(slides, rtSlide); err != nil {
+		return err
+	}
+	if err := open(notes, rtNotes); err != nil {
+		return err
+	}
+	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.start, b.start) })
+	for i := 1; i < len(spans); i++ {
+		if spans[i].start < spans[i-1].end {
+			return damaged("persist objects overlap")
 		}
-		seen[l.offset] = true
 	}
 
 	noteText := map[uint32][]string{} // by slide identifier
 	var order []uint32
 	for _, l := range notes {
-		text, of, err := page(m, data, l, rtNotes)
+		text, of, err := page(m, l)
 		if err != nil {
 			return err
 		}
@@ -350,7 +404,7 @@ func readPowerPoint(m *meter, f *cfb.File, res *Result) error {
 		delete(noteText, id)
 	}
 	for i, l := range slides {
-		text, _, err := page(m, data, l, rtSlide)
+		text, _, err := page(m, l)
 		if err != nil {
 			return err
 		}

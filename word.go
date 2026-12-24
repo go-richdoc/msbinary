@@ -3,8 +3,19 @@
 
 package msbinary
 
-// The layout below follows [MS-DOC]: Fib, FibBase, FibRgLw97, FibRgFcLcb97,
-// Clx, PlcPcd, Pcd and FcCompressed.
+// The layout below follows these pages of [MS-DOC], under
+// https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/ :
+//
+//	FibRgFcLcb97 (where fcClx and lcbClx are) 0c9df81f-98d0-454e-ad84-b612cd05b1a4
+//	Pcdt      9316ddeb-3441-4840-a501-85225ba32b35
+//	Pcd       498993c9-0a2d-47aa-8ada-fed27616e275
+//	PlcPcd    1caae71f-35c4-49d7-adf0-af5fc766331c
+//	Plcfld (field marks and their nesting) 751b09bb-72f0-45ef-8e87-666dea68219f
+//
+// as well as Fib, FibBase, FibRgLw97, Clx, FcCompressed and Retrieving Text.
+// The meaning given to the characters 0x07, 0x0B to 0x0E and 0x1E was not
+// checked against a page of the specification. Character properties are not
+// read: see the README for what that loses.
 
 import (
 	"encoding/binary"
@@ -168,7 +179,12 @@ func pieces(m *meter, doc, table []byte, total int) ([]uint16, error) {
 			return nil, damaged("piece outside the WordDocument stream")
 		}
 		b := doc[int(off):]
+		// Pieces may name the same bytes, so this is bounded by total, which
+		// readWord held to MaxText, and not by the size of the stream.
 		for j := range count {
+			if err := m.pulse(j); err != nil {
+				return nil, err
+			}
 			if width == 2 {
 				units = append(units, le16(b[2*j:]))
 			} else if u, ok := cp1252[b[j]]; ok {

@@ -32,15 +32,23 @@ name. `Detect` does that alone.
 Things to know before comparing documents:
 
 - **Word** text that is tracked as deleted, and hidden text, is included: both
-  are character properties, which are not read. A table row is not separated
-  from the next one: its end is one more tab.
+  are character properties, which are not read. For the same reason a symbol
+  inserted from a font (Insert Symbol) comes out as `(`, the placeholder
+  stored in its place. A table row is not separated from the next one: its end
+  is one more tab.
 - **Excel** number formats are not applied. A date is its serial number, a
   percentage its fraction. A formula result is the one cached in the file,
-  whatever wrote it; nothing is calculated.
+  whatever wrote it; nothing is calculated. Hidden and very hidden sheets are
+  returned, with `Part.Hidden` set; hidden rows and columns are returned
+  unmarked.
 - **PowerPoint** text of earlier edits, which the file still holds, is not
-  reported: only what the persist directory of the last edit reaches.
+  reported: only what the persist directory of the last edit reaches. A date,
+  time, slide number, header or footer field in a text comes out as its
+  placeholder character (for example `*`), not as what the slide shows.
 - `Document()` gives sheets as tables, so a sparse sheet gives many empty
-  cells.
+  cells. It holds up to about ninety bytes of heap for each byte of text (arm64;
+  the worst case is a sheet of newlines inside cells), about 1.4 GiB at the
+  default `MaxText`. The parts themselves cost far less.
 
 ## Errors
 
@@ -59,13 +67,34 @@ A failed `Parse` returns no result: there is no partial text.
 | `Limits` field | default | bounds |
 |---|---|---|
 | `MaxInput` | 64 MiB | size of the file, and of each stream read |
-| `MaxText` | 16 MiB | bytes of text, separators included |
-| `MaxRecords` | 4 Mi | records, pieces and references followed |
+| `MaxText` | 16 MiB | bytes of text, separators included; PowerPoint text as stored; Excel shared strings, used or not |
+| `MaxRecords` | 4 Mi | records, pieces and references followed, empty cells of a row |
 
-The context is checked while reading. Offsets and counts from the file are
-checked before use, the chain of PowerPoint edits can only go backwards, and no
-part of a file can be read through twice by being referenced twice. Macros and
-embedded objects are never executed or followed.
+The context is checked while reading, also inside one long text. Offsets and
+counts from the file are checked before use, and the chain of PowerPoint edits
+can only go backwards. A file may refer to the same bytes more than once:
+
+- **Word** pieces may name the same bytes, and nothing in the specification
+  forbids it, so their text is returned each time. Every character read is
+  charged to `MaxText`, however often its bytes are referenced.
+- **PowerPoint** persist objects (document, slides, notes) that overlap, or are
+  listed twice, are refused. Text referred to by slides through outline
+  references is charged each time.
+- **Excel** worksheets are each read up to where the next one begins, and a
+  shared string is charged each time a cell names it.
+
+Macros and embedded objects are never executed or followed.
+
+## What was checked against the specification
+
+The layouts follow [MS-DOC], [MS-XLS] and [MS-PPT]; the source files cite the
+pages of learn.microsoft.com that were read. Not checked against such a page:
+the Word control characters 0x07, 0x0B to 0x0E and 0x1E, the Excel records
+FilePass, String, Label, LabelSst, Number, BoolErr and RString, and the error
+code 0x2B (the BErr page does not list it). The specification does not say
+plainly whether a formatting run or phonetic data cut by an Excel Continue
+record starts with a flag byte; none is expected. LibreOffice writes runs that
+way; phonetic data cut so has no witness.
 
 ## Testing
 

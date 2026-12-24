@@ -38,10 +38,12 @@ func soffice(t *testing.T) string {
 	return p
 }
 
+var richText = strings.Repeat("ab", 2500)
+
 // many returns distinct strings, enough of them, one long enough, that the
 // shared string table has to be split over Continue records.
 func many() []string {
-	out := []string{strings.Repeat("long αβγ ", 2000) + "end"}
+	out := []string{strings.Repeat("long αβγ ", 2000) + "end", richText}
 	for i := range 700 {
 		out = append(out, fmt.Sprintf("item %d éàç", i), fmt.Sprintf("Ω%d 日本語のテキスト", i))
 	}
@@ -52,6 +54,11 @@ func manySheet() string {
 	var b strings.Builder
 	b.WriteString(`<table:table table:name="Many">`)
 	for _, s := range many() {
+		if s == richText {
+			// Every other letter bold: thousands of formatting runs, far more
+			// than one record holds, so that a Continue record starts among them.
+			s = strings.Repeat(`a<text:span text:style-name="B">b</text:span>`, len(richText)/2)
+		}
 		b.WriteString(`<table:table-row><table:table-cell office:value-type="string"><text:p>` + s + `</text:p></table:table-cell></table:table-row>`)
 	}
 	b.WriteString(`</table:table>`)
@@ -86,7 +93,7 @@ var oracleText = odf("text", `<office:master-styles><style:master-page style:nam
 <table:table table:name="T"><table:table-column table:number-columns-repeated="2"/><table:table-row><table:table-cell><text:p>cell one</text:p></table:table-cell><table:table-cell><text:p>cell two</text:p></table:table-cell></table:table-row></table:table>
 </office:text></office:body>`)
 
-var oracleSheet = odf("spreadsheet", `<office:body><office:spreadsheet>`+manySheet()+`
+var oracleSheet = odf("spreadsheet", `<office:automatic-styles><style:style style:name="B" style:family="text"><style:text-properties fo:font-weight="bold"/></style:style></office:automatic-styles><office:body><office:spreadsheet>`+manySheet()+`
 <table:table table:name="First"><table:table-row>
 <table:table-cell office:value-type="string"><text:p>shared text</text:p></table:table-cell>
 <table:table-cell office:value-type="float" office:value="42"><text:p>42</text:p></table:table-cell>

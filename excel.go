@@ -3,9 +3,20 @@
 
 package msbinary
 
-// The layout below follows [MS-XLS]: BOF, BoundSheet8, SST,
-// XLUnicodeRichExtendedString, FilePass, Formula, FormulaValue, String,
-// RkNumber and MulRk.
+// The layout below follows these pages of [MS-XLS], under
+// https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-xls/ :
+//
+//	BoundSheet8                 b9ec509a-235d-424e-871d-f8e721106501
+//	SST                         b6231b92-d32e-4626-badd-c3310a672bab
+//	XLUnicodeRichExtendedString 173d9f51-e5d3-43da-8de2-be7f22e119b9
+//	Continue                    999fae21-d3d9-42e8-8290-639782460c67
+//	RkNumber                    04fa5340-122f-49db-93ea-00cc75501efc
+//	MulRk                       d125fec1-fc58-4e11-8e87-762a762e0a3b
+//	BErr                        91beb411-d175-4c4e-b65f-e3bfbc53064c
+//
+// as well as the record numbers, BOF, Formula and FormulaValue. The FilePass,
+// String, Label, LabelSst, Number, BoolErr and RString layouts were not checked
+// against their pages, and BErr does not list 0x2B (#GETTING_DATA).
 
 import (
 	"cmp"
@@ -115,6 +126,11 @@ func (s *segments) take(dst []byte) error {
 	return nil
 }
 
+// skip passes over formatting runs or phonetic data. Where a Continue record
+// cuts them, it starts with their next byte: the byte that says how wide the
+// characters are is only there when characters are cut. The specification does
+// not say so in as many words. LibreOffice writes formatting runs cut this way
+// (the oracle test has it do so); phonetic data cut so has no witness.
 func (s *segments) skip(n int) error {
 	for n > 0 {
 		if _, err := s.more(); err != nil {
@@ -193,6 +209,7 @@ func (s *segments) str() (string, error) {
 type boundSheet struct {
 	offset uint32
 	kind   byte
+	hidden bool
 	name   string
 }
 
@@ -211,6 +228,11 @@ func readExcel(m *meter, f *cfb.File, res *Result) error {
 	if err != nil {
 		return err
 	}
+	starts := make([]uint32, len(sheets))
+	for i, sh := range sheets {
+		starts[i] = sh.offset
+	}
+	slices.Sort(starts)
 	seen := map[uint32]bool{}
 	for i, sh := range sheets {
 		if err := m.spend(len(sh.name) + 1); err != nil {
@@ -227,12 +249,18 @@ func readExcel(m *meter, f *cfb.File, res *Result) error {
 		if uint64(sh.offset) > uint64(len(data)) {
 			return damaged("sheet outside the workbook")
 		}
-		b.pos = int(sh.offset)
+		// A substream ends where the next one starts, so that no record is
+		// read for two sheets.
+		end := len(data)
+		if next, _ := slices.BinarySearch(starts, sh.offset+1); next < len(starts) && uint64(starts[next]) < uint64(end) {
+			end = int(starts[next])
+		}
+		b.data, b.pos = data[:end], int(sh.offset)
 		text, err := sheet(b, sst)
 		if err != nil {
 			return err
 		}
-		res.Parts = append(res.Parts, Part{Kind: Sheet, Name: sh.name, Number: i + 1, Text: text})
+		res.Parts = append(res.Parts, Part{Kind: Sheet, Name: sh.name, Number: i + 1, Hidden: sh.hidden, Text: text})
 	}
 	return nil
 }
@@ -278,7 +306,7 @@ func globals(b *biff) (sheets []boundSheet, sst []string, err error) {
 			if err != nil {
 				return nil, nil, err
 			}
-			sheets = append(sheets, boundSheet{offset: le32(body), kind: body[5], name: flat(name)})
+			sheets = append(sheets, boundSheet{offset: le32(body), kind: body[5], hidden: body[4]&3 != 0, name: flat(name)})
 		case recSST:
 			if sst, err = sharedStrings(b, body); err != nil {
 				return nil, nil, err
@@ -310,7 +338,12 @@ func sharedStrings(b *biff, body []byte) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		sst = append(sst, flat(text))
+		text = flat(text)
+		// They are all held at once, whether a cell uses them or not.
+		if b.m.shared += len(text); b.m.shared > b.m.lim.MaxText {
+			return nil, fmt.Errorf("%w: more than %d bytes of shared strings", ErrLimit, b.m.lim.MaxText)
+		}
+		sst = append(sst, text)
 	}
 	return sst, nil
 }
@@ -497,11 +530,15 @@ func join(m *meter, cells []cell) (string, error) {
 		if i+1 < len(cells) && cells[i+1].row == c.row && cells[i+1].col == c.col {
 			continue
 		}
+		empty := c.col - col - 1 // cells between the one before and this one
 		if c.row != row {
 			if row >= 0 {
 				out.WriteByte('\n')
 			}
-			row, col = c.row, 0
+			row, col, empty = c.row, 0, c.col
+		}
+		if err := m.count(empty); err != nil {
+			return "", err
 		}
 		// The first separator of a cell was paid for with it.
 		if err := m.spend(max(c.col-col-1, 0)); err != nil {
