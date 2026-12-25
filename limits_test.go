@@ -33,7 +33,9 @@ func TestTextNeverExceedsMaxText(t *testing.T) {
 		"empty cells in column 1": cells(t, sst(xstr("")), rows...),
 		"mixed columns":           cells(t, nil, mixed...),
 		"word":                    newWord([]int{4, 4}, piece{"abc\rdef\r", true}).file(t),
-		"powerpoint":              simpleDeck(t, box(rtSlideListText, 0, list), box(rtSlide, 0, shapes)),
+		// Nothing is trimmed, so the newlines alone pass the character count.
+		"word, two parts": newWord([]int{3, 3}, piece{"abcdef", true}).file(t),
+		"powerpoint":      simpleDeck(t, box(rtSlideListText, 0, list), box(rtSlide, 0, shapes)),
 	}
 	for name, file := range files {
 		full := len(must(t, file).Text())
@@ -116,6 +118,31 @@ func TestExcelJoinLooksAtTheContext(t *testing.T) {
 	text, err = join(&meter{ctx: &once{Context: context.Background()}, lim: lim}, column)
 	if !errors.Is(err, context.Canceled) || text != "" {
 		t.Errorf("%d bytes, %v", len(text), err)
+	}
+}
+
+// The characters of a Word part are gone through again after they are read:
+// the context is looked at there too.
+func TestWordTextLooksAtTheContext(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	text, err := wordText(&meter{ctx: cancelled}, []uint16{'a'})
+	if !errors.Is(err, context.Canceled) || text != "" {
+		t.Errorf("%q, %v", text, err)
+	}
+}
+
+// The outline texts of a slide list are joined after its records are read: the
+// context is looked at there too.
+func TestSlideListJoinLooksAtTheContext(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	body := slices.Concat(slidePersist(2, 256), header, header)
+	// One record already counted: reading these three does not look.
+	m := &meter{ctx: cancelled, lim: Limits{}.orDefaults(), records: 1}
+	list, err := slideList(m, body)
+	if !errors.Is(err, context.Canceled) || list != nil {
+		t.Errorf("%d slides, %v", len(list), err)
 	}
 }
 

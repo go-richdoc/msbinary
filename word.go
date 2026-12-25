@@ -112,7 +112,7 @@ func readWord(m *meter, f *cfb.File, res *Result) error {
 	for i, p := range wordParts {
 		u := units[:counts[i]]
 		units = units[counts[i]:]
-		text, err := wordText(u)
+		text, err := wordText(m, u)
 		if err != nil {
 			return err
 		}
@@ -203,11 +203,14 @@ func pieces(m *meter, doc, table []byte, total int) ([]uint16, error) {
 
 // wordText turns the characters of one subdocument into text. Of a field (0x13
 // instructions 0x14 result 0x15, possibly nested) only the result is kept.
-func wordText(u []uint16) (string, error) {
+func wordText(m *meter, u []uint16) (string, error) {
 	var open []bool // one per open field: still in its instructions
 	hidden := 0     // how many of them are
 	out := make([]uint16, 0, len(u))
-	for _, c := range u {
+	for i, c := range u {
+		if err := m.pulse(i); err != nil {
+			return "", err
+		}
 		switch c {
 		case 0x13:
 			open = append(open, true)
