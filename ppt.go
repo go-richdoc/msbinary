@@ -206,8 +206,13 @@ func slideList(m *meter, body []byte) ([]*listed, error) {
 		}
 		return nil
 	})
+	joined := 0
 	for _, l := range list {
 		for _, atoms := range l.atoms {
+			if err := m.pulse(joined); err != nil {
+				return nil, err
+			}
+			joined++
 			l.texts = append(l.texts, strings.Join(slices.DeleteFunc(atoms, isEmpty), "\n"))
 		}
 	}

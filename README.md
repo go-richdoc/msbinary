@@ -46,10 +46,7 @@ Things to know before comparing documents:
   time, slide number, header or footer field in a text comes out as its
   placeholder character (for example `*`), not as what the slide shows.
 - `Document()` gives sheets as tables, so a sparse sheet gives many empty
-  cells. It holds up to about ninety bytes of heap for each byte of text (arm64;
-  rows and lines that are empty or nearly so), about 1.4 GiB at the default
-  `MaxText`, and about 110 bytes for each part's heading, even when the part has
-  no text (`MaxRecords` bounds the parts). The parts themselves cost far less.
+  cells. Memory is described below.
 
 ## Errors
 
@@ -87,6 +84,25 @@ can only go backwards. A file may refer to the same bytes more than once:
   shared string is charged each time a cell names it.
 
 Macros and embedded objects are never executed or followed.
+
+## Memory
+
+Both steps cost far more than the file or its text. The figures are heap,
+measured on arm64; they are examples, not bounds.
+
+`Parse` has a peak of its own: 878 MB for a 50 MB `.xls` of MulRk cells,
+995 MB for a `.ppt` holding 66 MB of empty text headers.
+
+`Document()` holds more than the parts, and a small file is enough: 737 MiB
+for a 70,656-byte `.ppt`, about 434 MiB for a 348,672-byte `.xls`, 797 MB for a
+56 KB `.doc`. Per byte of text it is about ninety bytes for one long run of rows
+or lines that are empty or nearly so (about 1.4 GiB at the default `MaxText`),
+and more where the parts are many and tiny: 378 bytes with 1.6 million one-cell
+sheets. A part's heading alone is about 110 bytes, and an empty table cell about
+64.
+
+Where memory is scarce, lower `MaxInput`, `MaxText`, `MaxRecords` and
+`MaxEmptyCells`, and use the parts rather than `Document()`.
 
 ## What was checked against the specification
 

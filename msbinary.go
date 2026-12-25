@@ -134,14 +134,17 @@ func (r *Result) Text() string {
 // each part but the Word body, a table for each sheet, a paragraph per line
 // otherwise. Character formatting is not read.
 //
-// The document costs far more memory than the text. Measured on arm64, it
-// holds up to about ninety bytes of heap for each byte of text, and allocates
-// up to twice that while it is built: rows and lines that are empty or nearly
-// so cost the most. Ninety times the default [Limits.MaxText] is about
-// 1.4 GiB. A part has a heading even when it has no text, about a hundred and
-// ten bytes each; for a parsed file [Limits.MaxRecords] bounds their number. A
-// sheet with sparse cells makes many empty table cells, about sixty-four bytes
-// each, bounded by [Limits.MaxEmptyCells]. Lower the limits, or use the parts
+// The document costs far more memory than the text, and a small file is enough:
+// heap measured on arm64 reached 737 MiB for a presentation of 70,656 bytes.
+// For one long run of rows or lines that are empty or nearly so, it holds about
+// ninety bytes for each byte of text, about 1.4 GiB at the default
+// [Limits.MaxText]; where the parts are many and tiny it holds more, 378 bytes
+// with 1.6 million sheets of one cell. A part has a heading even when it has no
+// text, about a hundred and ten bytes each; for a parsed file
+// [Limits.MaxRecords] bounds their number. A sheet with sparse cells makes many
+// empty table cells, about sixty-four bytes each, bounded by
+// [Limits.MaxEmptyCells]. Parsing has a peak of its own, hundreds of megabytes
+// for some files of tens of megabytes. Lower the limits, or use the parts
 // directly, where memory is scarce.
 func (r *Result) Document() *richdoc.Document {
 	d := &richdoc.Document{}
